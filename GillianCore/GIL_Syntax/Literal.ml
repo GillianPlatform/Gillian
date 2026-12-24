@@ -24,7 +24,7 @@ let rec equal la lb =
   | Num za, Num zb -> Int.equal (Stdlib.compare za zb) 0
   | String sl, String sr | Loc sl, Loc sr -> String.equal sl sr
   | Type tl, Type tr -> Type.equal tl tr
-  | LList ll, LList lr -> List.for_all2 equal ll lr
+  | LList ll, LList lr -> List.equal equal ll lr
   | _ -> false
 
 let to_yojson = TypeDef__.literal_to_yojson
