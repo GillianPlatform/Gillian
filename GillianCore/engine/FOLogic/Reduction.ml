@@ -1417,10 +1417,6 @@ and reduce_lexpr_loop
     (* Conversions *)
     | UnOp (IntToNum, BinOp (le1, IPlus, le2)) ->
         BinOp (UnOp (IntToNum, le1), FPlus, UnOp (IntToNum, le2))
-    | UnOp (NumToInt, BinOp (le1, FPlus, le2)) ->
-        BinOp (UnOp (NumToInt, le1), IPlus, UnOp (NumToInt, le2))
-    | UnOp (NumToInt, BinOp (le1, FTimes, le2)) ->
-        BinOp (UnOp (NumToInt, le1), ITimes, UnOp (NumToInt, le2))
     | UnOp (IntToNum, UnOp (LstLen, x))
       when List.length
              (get_equal_expressions pfs (UnOp (LstLen, x))
