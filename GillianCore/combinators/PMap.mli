@@ -14,7 +14,10 @@ module type PMapImpl = sig
   val default_instantiation : Expr.t list
   val validate_index : Expr.t -> Expr.t option Delayed.t
   val get : t -> Expr.t -> (Expr.t * Entry.t) option Delayed.t
-  val set : idx:Expr.t -> idx':Expr.t -> Entry.t -> t -> t
+
+  (** Replace the binding at one resolved key, removing it if empty. *)
+  val set : Expr.t -> Entry.t -> t -> t
+
   val empty : t
   val fold : (Expr.t -> Entry.t -> 'a -> 'a) -> t -> 'a -> 'a
   val for_all : (Entry.t -> bool) -> t -> bool
@@ -22,16 +25,36 @@ module type PMapImpl = sig
   val substitution : Engine.Symbolic.Subst.t -> t -> t Delayed.t
 end
 
-module type OpenPMapType = sig
+type ('map, 'entry) binding = { map : 'map; key : Expr.t; entry : 'entry }
+
+module type CommonPMapType = sig
   include MyMonadicSMemory.S
   module Entry : MyMonadicSMemory.S
 
-  val get : t -> Expr.t -> (t * Expr.t * Entry.t, err_t) result Delayed.t
-  val set : idx:Expr.t -> idx':Expr.t -> Entry.t -> t -> t
+  (** A dynamic lookup may extend [binding.map] with a new entry. *)
+  val get : t -> Expr.t -> ((t, Entry.t) binding, err_t) result Delayed.t
+
+  (** Run the callback on each resolved key and entry. Each successful result
+      replaces that binding in the map returned by lookup. [lookup_error]
+      translates lookup errors into the callback's error type. *)
+  val update :
+    t ->
+    Expr.t ->
+    lookup_error:(err_t -> 'e) ->
+    (Expr.t -> Entry.t -> (Entry.t * 'a, 'e) result Delayed.t) ->
+    (t * 'a, 'e) result Delayed.t
+end
+
+module type OpenPMapType = sig
+  include CommonPMapType
+
+  (** Instantiate an entry at an already validated allocation key. Return the
+      updated map and the outputs of [Entry.instantiate]. *)
+  val alloc_at : t -> Expr.t -> Expr.t list -> (t * Expr.t list) Delayed.t
 end
 
 module type PMapType = sig
-  include OpenPMapType
+  include CommonPMapType
 
   val domain_add : Expr.t -> t -> t Delayed.t
 end

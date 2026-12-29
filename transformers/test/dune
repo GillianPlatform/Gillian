@@ -1,0 +1,11 @@
+(test
+ (name pmap_consumers)
+ (package transformers)
+ (libraries alcotest gillian prebuilt_js prebuilt_c))
+
+(rule
+ (alias runtest)
+ (package transformers)
+ (deps pmap_transfer.js)
+ (action
+  (run bash %{dep:pmap_transfer.sh} %{exe:../bin/t_js.exe})))

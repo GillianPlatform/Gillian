@@ -74,13 +74,7 @@ module type PMapImpl = sig
       `validate_index`). *)
   val get : t -> Expr.t -> (Expr.t * Entry.t) option Delayed.t
 
-  (** Updates the entry with the given state; `idx` represents the previous
-      index of the state, in case a new index was found for it. In other words,
-      after this operation the map must store nothing at `idx`, and the new
-      state at `idx'`. `idx` and `idx'` can be equal, in which case the state is
-      just added/updated. *)
-  val set : idx:Expr.t -> idx':Expr.t -> Entry.t -> t -> t
-
+  val set : Expr.t -> Entry.t -> t -> t
   val empty : t
   val fold : (Expr.t -> Entry.t -> 'a -> 'a) -> t -> 'a -> 'a
   val for_all : (Entry.t -> bool) -> t -> bool
@@ -88,19 +82,55 @@ module type PMapImpl = sig
   val substitution : Subst.t -> t -> t Delayed.t
 end
 
-module type OpenPMapType = sig
+type ('map, 'entry) binding = { map : 'map; key : Expr.t; entry : 'entry }
+
+module type CommonPMapType = sig
   include MyMonadicSMemory.S
   module Entry : MyMonadicSMemory.S
 
-  val get : t -> Expr.t -> (t * Expr.t * Entry.t, err_t) DR.t
-  val set : idx:Expr.t -> idx':Expr.t -> Entry.t -> t -> t
+  val get : t -> Expr.t -> ((t, Entry.t) binding, err_t) DR.t
+
+  val update :
+    t ->
+    Expr.t ->
+    lookup_error:(err_t -> 'e) ->
+    (Expr.t -> Entry.t -> (Entry.t * 'a, 'e) result Delayed.t) ->
+    (t * 'a, 'e) result Delayed.t
+end
+
+module type OpenPMapType = sig
+  include CommonPMapType
+
+  val alloc_at : t -> Expr.t -> Expr.t list -> (t * Expr.t list) Delayed.t
 end
 
 module type PMapType = sig
-  include OpenPMapType
+  include CommonPMapType
 
   val domain_add : Expr.t -> t -> t Delayed.t
 end
+
+module Binding = struct
+  let[@inline] replace ~set binding entry = set binding.key entry binding.map
+
+  let action_result ~set ~sub_error request binding = function
+    | Error e -> Error (sub_error request binding.key e)
+    | Ok (entry, outs) -> Ok (replace ~set binding entry, binding.key :: outs)
+
+  let consume_result ~set ~sub_error request binding = function
+    | Error e -> Error (sub_error request binding.key e)
+    | Ok (entry, outs) -> Ok (replace ~set binding entry, outs)
+end
+
+let update_binding set lookup ~lookup_error transform =
+  let open Delayed.Syntax in
+  let open DR.Syntax in
+  let* result = lookup in
+  match result with
+  | Error e -> DR.error (lookup_error e)
+  | Ok binding ->
+      let++ entry, out = transform binding.key binding.entry in
+      (Binding.replace ~set binding entry, out)
 
 module Make
     (I_Cons : functor (S : MyMonadicSMemory.S) -> PMapImpl with module Entry = S)
@@ -182,36 +212,37 @@ struct
         let+ d' = Delayed.reduce (NOp (SetUnion, [ d; ESet [ k ] ])) in
         (h, Some d')
 
-  let[@inline] get ((h, d) as s) idx =
+  let set key entry (h, d) = (I.set key entry h, d)
+  let insert s key entry = domain_add key (set key entry s)
+
+  let[@inline] get ((heap, domain) as map) request =
     let open Delayed.Syntax in
-    let* idx_opt = I.validate_index idx in
-    match idx_opt with
-    | None -> DR.error (InvalidIndexValue idx)
-    | Some idx' -> (
-        let* res = I.get h idx' in
-        match (res, d) with
-        | Some (idx', ss), _ -> DR.ok (s, idx', ss)
-        | None, None -> DR.ok (s, idx', S.empty ())
-        | None, Some d -> (
-            if%sat Expr.BinOp (idx', SetMem, d) then DR.ok (s, idx', S.empty ())
+    let* validated = I.validate_index request in
+    match validated with
+    | None -> DR.error (InvalidIndexValue request)
+    | Some validated_key -> (
+        let* found = I.get heap validated_key in
+        match (found, domain) with
+        | Some (key, entry), _ -> DR.ok { map; key; entry }
+        | None, None -> DR.ok { map; key = validated_key; entry = S.empty () }
+        | None, Some domain -> (
+            if%sat Expr.BinOp (validated_key, SetMem, domain) then
+              DR.ok { map; key = validated_key; entry = S.empty () }
             else
               match I.mode with
               | Static ->
                   Logging.normal (fun f ->
-                      f "STATIC NotAllocated: %a" Expr.pp idx');
-                  DR.error (NotAllocated idx')
+                      f "STATIC NotAllocated: %a" Expr.pp validated_key);
+                  DR.error (NotAllocated validated_key)
               | Dynamic ->
-                  let ss, _ = S.instantiate I.default_instantiation in
-                  let h' = I.set ~idx:idx' ~idx':idx ss h in
-                  let* s' = domain_add idx' (h', Some d) in
-                  DR.ok (s', idx', ss)))
+                  let entry, _ = S.instantiate I.default_instantiation in
+                  let* map = insert map validated_key entry in
+                  DR.ok { map; key = validated_key; entry }))
 
-  let set ~idx ~idx' entry ((h, d) : t) = (I.set ~idx ~idx' entry h, d)
+  let sub_error request key e = SubError (request, key, e)
 
-  let lifting_err idx idx' v fn =
-    match v with
-    | Ok v -> Ok (fn v)
-    | Error e -> Error (SubError (idx, idx', e))
+  let update map request ~lookup_error transform =
+    update_binding set (get map request) ~lookup_error transform
 
   let empty () : t = (I.empty, None)
 
@@ -220,22 +251,20 @@ struct
     let open DR.Syntax in
     match (action, args) with
     | SubAction _, [] -> failwith "Missing index for sub-action"
-    | SubAction action, idx :: args ->
-        let** s, idx', ss = get s idx in
-        let* () = Delayed.return ~learned:[ Expr.Infix.(idx == idx') ] () in
-        let+ r = S.execute_action action ss args in
-        let ( let+^ ) = lifting_err idx idx' in
-        let+^ ss', v = r in
-        let s' = set ~idx ~idx' ss' s in
-        (s', idx' :: v)
+    | SubAction action, request :: args ->
+        let** binding = get s request in
+        let* () =
+          Delayed.return ~learned:[ Expr.Infix.(request == binding.key) ] ()
+        in
+        let+ result = S.execute_action action binding.entry args in
+        Binding.action_result ~set ~sub_error request binding result
     | Alloc, args ->
         if I.mode = Dynamic then
           failwith "Alloc not allowed using dynamic indexing";
-        let* idx = I.make_fresh () in
-        let ss, v = S.instantiate args in
-        let s' = set ~idx ~idx':idx ss s in
-        let* s' = domain_add idx s' in
-        DR.ok (s', idx :: v)
+        let* key = I.make_fresh () in
+        let entry, outs = S.instantiate args in
+        let* s = insert s key entry in
+        DR.ok (s, key :: outs)
     | GetDomainSet, [] -> (
         match s with
         (* Implementation taken from JSIL:
@@ -261,13 +290,10 @@ struct
     let open DR.Syntax in
     match (pred, ins) with
     | SubPred _, [] -> failwith "Missing index for sub-predicate"
-    | SubPred pred, idx :: ins ->
-        let** s, idx', ss = get s idx in
-        let+ r = S.consume pred ss ins in
-        let ( let+^ ) = lifting_err idx idx' in
-        let+^ ss', v = r in
-        let s' = set ~idx ~idx' ss' s in
-        (s', v)
+    | SubPred pred, request :: ins ->
+        let** binding = get s request in
+        let+ result = S.consume pred binding.entry ins in
+        Binding.consume_result ~set ~sub_error request binding result
     | DomainSet, [] -> (
         match s with
         | h, Some d -> DR.ok ((h, None), [ d ])
@@ -279,10 +305,10 @@ struct
     let open MyUtils.Syntax in
     match (pred, args) with
     | SubPred _, [] -> failwith "Missing index for sub-predicate"
-    | SubPred pred, idx :: args ->
-        let*? s, idx', ss = get s idx in
-        let+ ss' = S.produce pred ss args in
-        set ~idx ~idx' ss' s
+    | SubPred pred, request :: args ->
+        let*? binding = get s request in
+        let+ entry = S.produce pred binding.entry args in
+        Binding.replace ~set binding entry
     | DomainSet, [ d' ] -> (
         match s with
         | _, Some _ -> Delayed.vanish ()
@@ -340,11 +366,7 @@ struct
     | [] -> ((I.empty, Some (Expr.ESet [])), [])
     | [ Expr.EList fields ] ->
         let ss, _ = S.instantiate [] in
-        let h =
-          List.fold_left
-            (fun acc k -> I.set ~idx:k ~idx':k ss acc)
-            I.empty fields
-        in
+        let h = List.fold_left (fun acc k -> I.set k ss acc) I.empty fields in
         let d = Expr.ESet fields in
         ((h, Some d), [])
     | _ -> failwith "Invalid arguments for instantiation"
@@ -458,23 +480,27 @@ struct
   let list_preds () =
     List.map (fun (p, ins, outs) -> (p, "index" :: ins, outs)) (S.list_preds ())
 
-  let[@inline] get s idx =
+  let[@inline] get map request =
     let open Delayed.Syntax in
-    let* idx_opt = I.validate_index idx in
-    match idx_opt with
-    | None -> DR.error (InvalidIndexValue idx)
-    | Some idx' -> (
-        let* res = I.get s idx' in
-        match res with
-        | None -> DR.ok (s, idx', S.empty ())
-        | Some (idx', ss) -> DR.ok (s, idx', ss))
+    let* validated = I.validate_index request in
+    match validated with
+    | None -> DR.error (InvalidIndexValue request)
+    | Some validated_key -> (
+        let* found = I.get map validated_key in
+        match found with
+        | None -> DR.ok { map; key = validated_key; entry = S.empty () }
+        | Some (key, entry) -> DR.ok { map; key; entry })
 
   let set = I.set
 
-  let[@inline] lifting_err idx idx' v fn =
-    match v with
-    | Ok v -> Ok (fn v)
-    | Error e -> Error (SubError (idx, idx', e))
+  let alloc_at s key args =
+    let entry, outs = S.instantiate args in
+    Delayed.return (set key entry s, outs)
+
+  let sub_error request key e = SubError (request, key, e)
+
+  let update map request ~lookup_error transform =
+    update_binding set (get map request) ~lookup_error transform
 
   let empty () : t = I.empty
 
@@ -483,17 +509,13 @@ struct
     let open DR.Syntax in
     match (action, args) with
     | SubAction _, [] -> failwith "Missing index for sub-action"
-    | SubAction action, idx :: args ->
-        let** s, idx', ss = get s idx in
-        let+ r = S.execute_action action ss args in
-        let ( let+^ ) = lifting_err idx idx' in
-        let+^ ss', v = r in
-        let s' = set ~idx ~idx' ss' s in
-        (s', idx' :: v)
+    | SubAction action, request :: args ->
+        let** binding = get s request in
+        let+ result = S.execute_action action binding.entry args in
+        Binding.action_result ~set ~sub_error request binding result
     | Alloc, args ->
         let* idx = I.make_fresh () in
-        let ss, v = S.instantiate args in
-        let s' = set ~idx ~idx':idx ss s in
+        let* s', v = alloc_at s idx args in
         DR.ok (s', idx :: v)
 
   let[@inline] consume pred s ins =
@@ -501,23 +523,20 @@ struct
     let open DR.Syntax in
     match ins with
     | [] -> failwith "Missing index for sub-predicate"
-    | idx :: ins ->
-        let** s, idx', ss = get s idx in
-        let+ r = S.consume pred ss ins in
-        let ( let+^ ) = lifting_err idx idx' in
-        let+^ ss', v = r in
-        let s' = set ~idx ~idx' ss' s in
-        (s', v)
+    | request :: ins ->
+        let** binding = get s request in
+        let+ result = S.consume pred binding.entry ins in
+        Binding.consume_result ~set ~sub_error request binding result
 
   let[@inline] produce pred s args =
     let open Delayed.Syntax in
     let open MyUtils.Syntax in
     match args with
     | [] -> failwith "Missing index for sub-predicate"
-    | idx :: args ->
-        let*? s, idx', ss = get s idx in
-        let+ ss' = S.produce pred ss args in
-        set ~idx ~idx' ss' s
+    | request :: args ->
+        let*? binding = get s request in
+        let+ entry = S.produce pred binding.entry args in
+        Binding.replace ~set binding entry
 
   let compose = I.compose
   let is_exclusively_owned _ _ = Delayed.return false
@@ -661,10 +680,8 @@ struct
   let validate_index = I.is_valid_index
   let[@inline] get idx h = ExpMap.sym_find_opt h idx
 
-  let[@inline] set ~idx ~idx' s h =
-    if S.is_empty s then ExpMap.remove idx h
-    else if Expr.equal idx idx' then ExpMap.add idx s h
-    else ExpMap.remove idx h |> ExpMap.add idx' s
+  let[@inline] set key s h =
+    if S.is_empty s then ExpMap.remove key h else ExpMap.add key s h
 
   let compose = ExpMap.sym_merge S.compose
 
@@ -726,13 +743,13 @@ struct
             | Some (idx'', v) -> DO.some (idx'', v)
             | None -> DO.none ()))
 
-  let[@inline] set ~idx ~idx' s (ch, sh) =
-    (* remove from both (dont know where it was) *)
-    let ch', sh' = (ExpMap.remove idx ch, ExpMap.remove idx sh) in
+  let[@inline] set key s (ch, sh) =
+    (* Updating an entry may change which partition owns it. *)
+    let ch', sh' = (ExpMap.remove key ch, ExpMap.remove key sh) in
     if S.is_empty s then (ch', sh')
-    else if Expr.is_concrete idx' && S.is_concrete s then
-      (ExpMap.add idx' s ch', sh')
-    else (ch', ExpMap.add idx' s sh')
+    else if Expr.is_concrete key && S.is_concrete s then
+      (ExpMap.add key s ch', sh')
+    else (ch', ExpMap.add key s sh')
 
   let compose (ch1, sh1) (ch2, sh2) =
     let open Delayed.Syntax in
@@ -808,8 +825,8 @@ module ALocImpl (S : MyMonadicSMemory.S) = struct
     | Some v -> DO.some (idx, v)
     | None -> DO.none ()
 
-  let[@inline] set ~idx:_ ~idx' s h =
-    let idx_s = get_loc_fast idx' in
+  let[@inline] set key s h =
+    let idx_s = get_loc_fast key in
     if S.is_empty s then SMap.remove idx_s h else SMap.add idx_s s h
 
   let compose h1 h2 =
