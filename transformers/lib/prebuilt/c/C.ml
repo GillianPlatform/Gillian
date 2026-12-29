@@ -46,29 +46,28 @@ module ExtendMemory (S : OpenPMapType with module Entry = BaseBlock) = struct
 
     let exec_move s args =
       match args with
-      | [ dst_loc; dst_ofs; src_loc; src_ofs; size ] -> (
+      | [ dst_loc; dst_ofs; src_loc; src_ofs; size ] ->
           let open DR.Syntax in
           let open Expr.Infix in
           if%sat size == Expr.zero_i then DR.ok (s, [])
           else
-            let**^ s, _, src = S.get s src_loc in
-            let**^ s, dst_loc', dest = S.get s dst_loc in
-            match (src, dest) with
-            | Gillian.Combinators.Freeable.None, _
-            | _, Gillian.Combinators.Freeable.None -> DR.error MoveOnMissing
-            | Gillian.Combinators.Freeable.Freed, _
-            | _, Gillian.Combinators.Freeable.Freed -> DR.error MoveOnFreed
-            | ( Gillian.Combinators.Freeable.SubState src,
-                Gillian.Combinators.Freeable.SubState dest ) ->
-                let** dest =
-                  DR.map_error (BlockTree.move dest dst_ofs src src_ofs size)
-                    (fun e -> BlockTreeErr (src_loc, dst_loc, e))
-                in
-                let s' =
-                  S.set ~idx:dst_loc ~idx':dst_loc'
-                    (Gillian.Combinators.Freeable.SubState dest) s
-                in
-                DR.ok (s', []))
+            let**^ source = S.get s src_loc in
+            S.update source.map dst_loc
+              ~lookup_error:(fun e -> BaseError e)
+              (fun _ dest ->
+                match (source.entry, dest) with
+                | Gillian.Combinators.Freeable.None, _
+                | _, Gillian.Combinators.Freeable.None -> DR.error MoveOnMissing
+                | Gillian.Combinators.Freeable.Freed, _
+                | _, Gillian.Combinators.Freeable.Freed -> DR.error MoveOnFreed
+                | ( Gillian.Combinators.Freeable.SubState src,
+                    Gillian.Combinators.Freeable.SubState dest ) ->
+                    let++ dest =
+                      DR.map_error
+                        (BlockTree.move dest dst_ofs src src_ofs size) (fun e ->
+                          BlockTreeErr (src_loc, dst_loc, e))
+                    in
+                    (Gillian.Combinators.Freeable.SubState dest, []))
       | _ -> failwith "Invalid arguments for mem_move"
 
     let pred_zero = S.pred_from_str "zeros" |> Option.get

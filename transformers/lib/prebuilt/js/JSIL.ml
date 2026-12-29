@@ -323,8 +323,7 @@ module PatchAlloc (Map : OpenPMapType) = struct
               failwith "Invalid index given for alloc (no error handles this)"
         in
         let idx = Expr.loc_from_loc_name idx in
-        let ss, v = Map.Entry.instantiate [ v ] in
-        let s' = set ~idx ~idx':idx ss s in
+        let* s', v = Map.alloc_at s idx [ v ] in
         Delayed_result.ok (s', idx :: v)
     | "alloc", _ -> failwith "Invalid arguments for alloc"
     | _ -> execute_action a s args
